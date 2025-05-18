@@ -1,0 +1,3 @@
+add_executable(simple_strategy simple_strategy.cpp)
+target_include_directories(simple_strategy PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(simple_strategy PRIVATE algoedge_core algoedge_data algoedge_strategy)

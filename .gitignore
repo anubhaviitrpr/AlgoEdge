@@ -1,0 +1,95 @@
+# Ignore build directories
+build/
+out/
+CMakeFiles/
+Debug/
+Release/
+x64/
+x86/
+win32/
+bin/
+obj/
+
+# Ignore IDE-specific files
+.vscode/
+.vs/
+.idea/
+*.swp
+*.swo
+*.user
+*.suo
+*.ncb
+*.sdf
+*.opensdf
+*.vcproj.*.user
+*.vcxproj.user
+*.VC.db
+*.VC.VC.opendb
+
+# Ignore compile artifacts
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.so
+*.a
+*.dylib
+CMakeCache.txt
+CMakeSettings.json
+cmake_install.cmake
+*.sln
+*.vcxproj
+*.vcxproj.filters
+Makefile
+
+# Ignore generated files
+generated/
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+*.qm
+
+# Ignore dependencies
+/vendor/
+/deps/
+
+# Ignore logs and databases
+*.log
+*.sql
+*.sqlite
+
+# Ignore OS-specific files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Ignore temporary backup files
+*~
+*.bak
+*.backup
+*.save
+
+# Additional C++ specific ignores
+compile_commands.json
+CTestTestfile.cmake
+Testing/
+*.tmp
+*.stackdump
+ipch/
+*.aps
+*.opendb
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+*.code-workspace
+.history/
+
+# Data files that may be large or personal
+*.csv
+*.dat
