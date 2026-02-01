@@ -12,6 +12,14 @@
 #include <string>
 #include <map>
 #include <ctime>
+#include <chrono>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <sys/resource.h>
+#endif
 
 namespace AlgoEdge {
 
@@ -29,6 +37,117 @@ Anubhav& Anubhav::addStrategy(StrategyPtr strategy) {
     return *this;
 }
 
+// Helper function to get current memory usage
+static size_t getCurrentMemoryUsage() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc))) {
+        return pmc.WorkingSetSize;
+    }
+    return 0;
+#else
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        return usage.ru_maxrss * 1024; // Convert KB to bytes
+    }
+    return 0;
+#endif
+}
+
+void Anubhav::producerThread(SPSCQueue<OHLCVData>& queue, CSVDataFeed& dataFeed) {
+    const auto& data = dataFeed.getData();
+    
+    for (const auto& ohlcv : data) {
+        if (!queue.push(ohlcv)) {
+            break;
+        }
+    }
+    
+    queue.finish();
+}
+
+void Anubhav::consumerThread(SPSCQueue<OHLCVData>& queue) {
+    OHLCVData data("1970-01-01T00:00:00+00:00", 0, 0, 0, 0, 0);
+    size_t index = 0;
+    
+    while (queue.pop(data)) {
+        // Process existing trade signals up to this point in time
+        while (!signals_.empty() && signals_.front().index <= index) {
+            const auto& signal = signals_.front();
+            
+            if (signal.type == TradeSignal::Type::BUY && currentShares_ == 0.0) {
+                // Buy with all available cash (simplified)
+                currentShares_ = currentCash_ / signal.price;
+                std::cout << "ENGINE: Executed BUY at " << signal.price 
+                          << ", shares: " << currentShares_
+                          << ", cash remaining: " << (currentCash_ - currentShares_ * signal.price) 
+                          << std::endl;
+                currentCash_ = 0.0;
+                
+                // Record the position
+                positions_[currentSymbol_] = {signal.price, currentShares_, currentShares_ * signal.price};
+            } 
+            else if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
+                // Sell all shares
+                currentCash_ += currentShares_ * signal.price;
+                std::cout << "ENGINE: Executed SELL at " << signal.price 
+                          << ", shares: " << currentShares_
+                          << ", cash: " << currentCash_ 
+                          << std::endl;
+                currentShares_ = 0.0;
+                
+                // Remove the position
+                positions_.erase(currentSymbol_);
+            }
+            
+            signals_.erase(signals_.begin());
+        }
+        
+        // Update the value of any open positions
+        if (currentShares_ > 0.0) {
+            positions_[currentSymbol_].value = currentShares_ * data.getClose();
+        }
+        
+        // Track last processed price
+        lastProcessedPrice_ = data.getClose();
+        
+        // Process data point with strategies
+        for (auto& strategy : strategies_) {
+            strategy->onData(data, index);
+        }
+        
+        // Calculate portfolio value for equity curve
+        double portfolioValue = currentCash_;
+        for (const auto& [sym, pos] : positions_) {
+            portfolioValue += pos.value;
+        }
+        
+        equityCurve_.push_back(portfolioValue);
+        
+        // Update high water mark and check drawdown
+        if (portfolioValue > highWaterMark_) {
+            highWaterMark_ = portfolioValue;
+        }
+        
+        double currentDrawdown = 0.0;
+        if (highWaterMark_ > 0.0) {
+            currentDrawdown = (highWaterMark_ - portfolioValue) / highWaterMark_;
+        }
+        
+        if (currentDrawdown > maxDrawdown_) {
+            maxDrawdown_ = currentDrawdown;
+        }
+        
+        // Update peak memory usage
+        size_t currentMemory = getCurrentMemoryUsage();
+        if (currentMemory > peakMemoryUsageBytes_) {
+            peakMemoryUsageBytes_ = currentMemory;
+        }
+        
+        index++;
+    }
+}
+
 bool Anubhav::run() {
     if (dataFeeds_.empty()) {
         std::cerr << "No data feeds added to the engine." << std::endl;
@@ -40,6 +159,9 @@ bool Anubhav::run() {
         return false;
     }
     
+    // Start timing
+    auto startTime = std::chrono::high_resolution_clock::now();
+    
     // Reset the engine state
     signals_.clear();
     currentCash_ = initialCash_;
@@ -47,6 +169,9 @@ bool Anubhav::run() {
     equityCurve_.clear();
     highWaterMark_ = initialCash_;
     maxDrawdown_ = 0.0;
+    peakMemoryUsageBytes_ = 0;
+    lastProcessedPrice_ = 0.0;
+    currentShares_ = 0.0;
     
     // Load all data feeds
     for (auto& dataFeed : dataFeeds_) {
@@ -78,74 +203,96 @@ bool Anubhav::run() {
     }
     
     // For simplicity, we'll use only the first data feed for now
-    // In a more complex implementation, we would handle multiple data feeds
-    const auto& data = dataFeeds_[0].getData();    // Run the backtest
-    double shares = 0.0;  // For a simple long-only strategy
-    std::string symbol = "STOCK"; // Default symbol for now, in future we'd use actual symbol
-
-    for (size_t i = 0; i < data.size(); ++i) {
-        // Process existing trade signals up to this point in time
-        while (!signals_.empty() && signals_.front().index <= i) {
-            const auto& signal = signals_.front();
-            
-            if (signal.type == TradeSignal::Type::BUY && shares == 0.0) {
-                // Buy with all available cash (simplified)
-                shares = currentCash_ / signal.price;
-                std::cout << "ENGINE: Executed BUY at " << signal.price 
-                          << ", shares: " << shares
-                          << ", cash remaining: " << (currentCash_ - shares * signal.price) 
-                          << std::endl;
-                currentCash_ = 0.0;
+    const auto& data = dataFeeds_[0].getData();
+    
+    if (useThreading_) {
+        std::cout << "\n[Producer-Consumer Mode]" << std::endl;
+        std::cout << "Queue capacity: " << bufferSize_ << std::endl;
+        
+        SPSCQueue<OHLCVData> queue(bufferSize_);
+        
+        std::thread producer(&Anubhav::producerThread, this, std::ref(queue), std::ref(dataFeeds_[0]));
+        std::thread consumer(&Anubhav::consumerThread, this, std::ref(queue));
+        
+        producer.join();
+        consumer.join();
+    } else {
+        std::cout << "\n[Batch Processing Mode]" << std::endl;
+        
+        // Original single-threaded batch processing
+        for (size_t i = 0; i < data.size(); ++i) {
+            // Process existing trade signals up to this point in time
+            while (!signals_.empty() && signals_.front().index <= i) {
+                const auto& signal = signals_.front();
                 
-                // Record the position
-                positions_[symbol] = {signal.price, shares, shares * signal.price};
-            } 
-            else if (signal.type == TradeSignal::Type::SELL && shares > 0.0) {
-                // Sell all shares
-                currentCash_ += shares * signal.price;
-                std::cout << "ENGINE: Executed SELL at " << signal.price 
-                          << ", shares: " << shares
-                          << ", cash: " << currentCash_ 
-                          << std::endl;
-                shares = 0.0;
+                if (signal.type == TradeSignal::Type::BUY && currentShares_ == 0.0) {
+                    // Buy with all available cash (simplified)
+                    currentShares_ = currentCash_ / signal.price;
+                    std::cout << "ENGINE: Executed BUY at " << signal.price 
+                              << ", shares: " << currentShares_
+                              << ", cash remaining: " << (currentCash_ - currentShares_ * signal.price) 
+                              << std::endl;
+                    currentCash_ = 0.0;
+                    
+                    // Record the position
+                    positions_[currentSymbol_] = {signal.price, currentShares_, currentShares_ * signal.price};
+                } 
+                else if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
+                    // Sell all shares
+                    currentCash_ += currentShares_ * signal.price;
+                    std::cout << "ENGINE: Executed SELL at " << signal.price 
+                              << ", shares: " << currentShares_
+                              << ", cash: " << currentCash_ 
+                              << std::endl;
+                    currentShares_ = 0.0;
+                    
+                    // Remove the position
+                    positions_.erase(currentSymbol_);
+                }
                 
-                // Remove the position
-                positions_.erase(symbol);
+                signals_.erase(signals_.begin());
             }
             
-            signals_.erase(signals_.begin());
-        }
-        
-        // Update the value of any open positions
-        if (shares > 0.0) {
-            positions_[symbol].value = shares * data[i].getClose();
-        }
-        
-        // Process data point with strategies
-        for (auto& strategy : strategies_) {
-            strategy->onData(data[i], i);
-        }
-        
-        // Calculate portfolio value for equity curve
-        double portfolioValue = currentCash_;
-        for (const auto& [sym, pos] : positions_) {
-            portfolioValue += pos.value;
-        }
-        
-        equityCurve_.push_back(portfolioValue);
-        
-        // Update high water mark and check drawdown
-        if (portfolioValue > highWaterMark_) {
-            highWaterMark_ = portfolioValue;
-        }
-        
-        double currentDrawdown = 0.0;
-        if (highWaterMark_ > 0.0) {  // Avoid division by zero
-            currentDrawdown = (highWaterMark_ - portfolioValue) / highWaterMark_;
-        }
-        
-        if (currentDrawdown > maxDrawdown_) {
-            maxDrawdown_ = currentDrawdown;
+            // Update the value of any open positions
+            if (currentShares_ > 0.0) {
+                positions_[currentSymbol_].value = currentShares_ * data[i].getClose();
+            }
+            
+            // Track last processed price
+            lastProcessedPrice_ = data[i].getClose();
+            
+            // Process data point with strategies
+            for (auto& strategy : strategies_) {
+                strategy->onData(data[i], i);
+            }
+            
+            // Calculate portfolio value for equity curve
+            double portfolioValue = currentCash_;
+            for (const auto& [sym, pos] : positions_) {
+                portfolioValue += pos.value;
+            }
+            
+            equityCurve_.push_back(portfolioValue);
+            
+            // Update high water mark and check drawdown
+            if (portfolioValue > highWaterMark_) {
+                highWaterMark_ = portfolioValue;
+            }
+            
+            double currentDrawdown = 0.0;
+            if (highWaterMark_ > 0.0) {
+                currentDrawdown = (highWaterMark_ - portfolioValue) / highWaterMark_;
+            }
+            
+            if (currentDrawdown > maxDrawdown_) {
+                maxDrawdown_ = currentDrawdown;
+            }
+            
+            // Update peak memory usage
+            size_t currentMemory = getCurrentMemoryUsage();
+            if (currentMemory > peakMemoryUsageBytes_) {
+                peakMemoryUsageBytes_ = currentMemory;
+            }
         }
     }
     
@@ -158,35 +305,39 @@ bool Anubhav::run() {
     while (!signals_.empty()) {
         const auto& signal = signals_.front();
         
-        if (signal.type == TradeSignal::Type::SELL && shares > 0.0) {
+        if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
             // Sell all shares
-            currentCash_ += shares * signal.price;
+            currentCash_ += currentShares_ * signal.price;
             std::cout << "ENGINE: Executed final SELL at " << signal.price 
-                      << ", shares: " << shares
+                      << ", shares: " << currentShares_
                       << ", cash: " << currentCash_ 
                       << std::endl;
-            shares = 0.0;
-            positions_.erase(symbol);
+            currentShares_ = 0.0;
+            positions_.erase(currentSymbol_);
         }
         
         signals_.erase(signals_.begin());
     }
     
     // Close any remaining positions at the last price
-    if (shares > 0.0 && !data.empty()) {
-        double lastPrice = data.back().getClose();
-        currentCash_ += shares * lastPrice;
-        std::cout << "ENGINE: Closing final position at " << lastPrice
-                  << ", shares: " << shares 
+    if (currentShares_ > 0.0 && lastProcessedPrice_ > 0.0) {
+        currentCash_ += currentShares_ * lastProcessedPrice_;
+        std::cout << "Closing final position at the end of the backtest" << std::endl;
+        std::cout << "ENGINE: Closing final position at " << lastProcessedPrice_
+                  << ", shares: " << currentShares_ 
                   << ", cash: " << currentCash_
                   << std::endl;
-        shares = 0.0;
+        currentShares_ = 0.0;
         positions_.clear();
     }
     
     // Calculate final results
     finalCash_ = currentCash_;
     totalReturn_ = (finalCash_ / initialCash_) - 1.0;
+    
+    // End timing
+    auto endTime = std::chrono::high_resolution_clock::now();
+    executionTimeMs_ = std::chrono::duration<double, std::milli>(endTime - startTime).count();
     
     return true;
 }
@@ -200,192 +351,8 @@ void Anubhav::printResults() const {
     std::cout << "Final Cash:       $" << finalCash_ << std::endl;
     std::cout << "Total Return:     " << (totalReturn_ * 100) << "%" << std::endl;
     std::cout << "Max Drawdown:     " << (maxDrawdown_ * 100) << "%" << std::endl;
-    // Calculate additional statistics
-    if (!equityCurve_.empty() && !dataFeeds_.empty()) {
-        const auto& data = dataFeeds_[0].getData();
-          // Calculate the actual time period in years using first and last data points
-        double years = 0.0;
-        if (!data.empty() && data.size() >= 2) {
-            // Get first and last dates
-            auto firstDate = data.front().getDateTime();
-            auto lastDate = data.back().getDateTime();
-            
-            // Debug: Print first and last dates in human-readable format
-            auto printDateTime = [](const std::chrono::system_clock::time_point& tp, const std::string& label) {
-                auto tt = std::chrono::system_clock::to_time_t(tp);
-                std::tm localTime = {};
-                
-                #ifdef _WIN32
-                localtime_s(&localTime, &tt);
-                #else
-                localtime_r(&tt, &localTime);
-                #endif
-                
-                char buffer[100];
-                std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &localTime);
-                std::cout << label << ": " << buffer << std::endl;
-            };
-            
-            printDateTime(firstDate, "Start Date");
-            printDateTime(lastDate, "End Date");
-            
-            // Calculate difference in seconds (for safety, ensure dates are in correct order)
-            if (lastDate > firstDate) {
-                auto durationInSeconds = std::chrono::duration_cast<std::chrono::seconds>(lastDate - firstDate).count();
-                
-                // Convert to years (approximate, not accounting for leap years)
-                constexpr double secondsPerYear = 365.25 * 24 * 60 * 60;
-                years = static_cast<double>(durationInSeconds) / secondsPerYear;
-                
-                // Also calculate years based on trading days for comparison
-                double tradingDays = static_cast<double>(data.size()) / 390.0; // Assuming 390 minutes per trading day
-                double tradingYears = tradingDays / 252.0; // Assuming 252 trading days per year
-                
-                std::cout << "Backtest Period:   " << years << " calendar years" << std::endl;
-                std::cout << "Trading Days:      " << tradingDays << " days" << std::endl;
-                std::cout << "Trading Period:    " << tradingYears << " trading years" << std::endl;
-            } else {
-                // Fallback if dates are somehow incorrect
-                std::cout << "WARNING: Date calculation error - first date is after last date!" << std::endl;
-                years = static_cast<double>(data.size()) / (252.0 * 390.0); // Assuming 390 minutes per trading day
-                std::cout << "Backtest Period:   " << years << " years (estimated from data points)" << std::endl;
-            }
-        } else {
-            // Fallback to simplistic calculation
-            years = static_cast<double>(equityCurve_.size()) / 252.0;
-            std::cout << "Backtest Period:   " << years << " years (estimated from equity curve)" << std::endl;
-        }
-          // Calculate annualized return
-        double annualizedReturn = 0.0;
-        if (years > 0) {
-            // Convert total return to annualized using CAGR formula
-            annualizedReturn = std::pow(1.0 + totalReturn_, 1.0 / years) - 1.0;
-            std::cout << "Annualized Return: " << (annualizedReturn * 100) << "%" << std::endl;
-            
-            // Double-check with a different calculation to verify
-            double startValue = initialCash_;
-            double endValue = finalCash_;
-            double alternativeCAGR = std::pow(endValue / startValue, 1.0 / years) - 1.0;
-            std::cout << "CAGR Check:        " << (alternativeCAGR * 100) << "%" << std::endl;
-        }
-        
-        // Calculate returns - depends on data frequency, we'll detect daily returns
-        if (equityCurve_.size() > 1) {
-            // For intraday data, we should group returns by day for volatility calculation
-            std::map<std::string, double> dailyEquity;
-            
-            if (!data.empty()) {
-                // Group equity curve by day
-                for (size_t i = 0; i < std::min(data.size(), equityCurve_.size()); ++i) {
-                    auto timePoint = data[i].getDateTime();
-                    auto tt = std::chrono::system_clock::to_time_t(timePoint);
-                    std::tm localTime = {};
-                    
-                    #ifdef _WIN32
-                    localtime_s(&localTime, &tt);
-                    #else
-                    localtime_r(&tt, &localTime);
-                    #endif
-                    
-                    // Format date as YYYY-MM-DD
-                    char dateStr[11];
-                    std::strftime(dateStr, sizeof(dateStr), "%Y-%m-%d", &localTime);
-                    
-                    // Store the last equity value for each day
-                    dailyEquity[dateStr] = equityCurve_[i];
-                }
-            }
-            
-            std::vector<double> dailyReturns;
-            
-            // If we successfully grouped by day
-            if (dailyEquity.size() > 1) {
-                auto it = dailyEquity.begin();
-                auto prevValue = it->second;
-                ++it;
-                
-                for (; it != dailyEquity.end(); ++it) {
-                    dailyReturns.push_back(it->second / prevValue - 1.0);
-                    prevValue = it->second;
-                }
-            } else {
-                // Fallback to raw returns if grouping failed
-                for (size_t i = 1; i < equityCurve_.size(); ++i) {
-                    dailyReturns.push_back(equityCurve_[i] / equityCurve_[i-1] - 1.0);
-                }
-            }
-              // Calculate mean
-            double mean = std::accumulate(dailyReturns.begin(), dailyReturns.end(), 0.0) / dailyReturns.size();
-            
-            // Calculate variance
-            double variance = 0.0;
-            for (const double& ret : dailyReturns) {
-                variance += std::pow(ret - mean, 2);
-            }
-            variance /= dailyReturns.size();
-            
-            // Standard deviation (daily volatility)
-            double dailyVolatility = std::sqrt(variance);
-            
-            // Annualized volatility (assuming 252 trading days per year)
-            double annualizedVolatility = dailyVolatility * std::sqrt(252.0);
-            
-            std::cout << "Daily Volatility: " << (dailyVolatility * 100) << "%" << std::endl;
-            std::cout << "Ann. Volatility:  " << (annualizedVolatility * 100) << "%" << std::endl;
-            
-            // Sharpe ratio (assuming risk-free rate of 0% for simplicity)
-            if (annualizedVolatility > 0) {
-                double sharpeRatio = annualizedReturn / annualizedVolatility;
-                std::cout << "Sharpe Ratio:     " << sharpeRatio << std::endl;
-                
-                // Calculate other common performance metrics
-                
-                // Sortino ratio (downside volatility)
-                std::vector<double> negativeReturns;
-                for (const auto& ret : dailyReturns) {
-                    if (ret < 0) {
-                        negativeReturns.push_back(ret);
-                    }
-                }
-                
-                if (!negativeReturns.empty()) {
-                    double downsideVariance = 0.0;
-                    for (const double& ret : negativeReturns) {
-                        downsideVariance += ret * ret;  // Squared negative returns
-                    }
-                    downsideVariance /= negativeReturns.size();
-                    
-                    double downsideVolatility = std::sqrt(downsideVariance) * std::sqrt(252.0);
-                    if (downsideVolatility > 0) {
-                        double sortinoRatio = annualizedReturn / downsideVolatility;
-                        std::cout << "Sortino Ratio:    " << sortinoRatio << std::endl;
-                    }
-                }
-                
-                // Calculate max drawdown duration
-                if (!equityCurve_.empty()) {
-                    size_t maxDDDuration = 0;
-                    size_t currentDDDuration = 0;
-                    double peak = equityCurve_[0];
-                    
-                    for (const auto& value : equityCurve_) {
-                        if (value >= peak) {
-                            peak = value;
-                            currentDDDuration = 0;
-                        } else {
-                            currentDDDuration++;
-                            if (currentDDDuration > maxDDDuration) {
-                                maxDDDuration = currentDDDuration;
-                            }
-                        }
-                    }
-                    
-                    std::cout << "Max DD Duration:  " << maxDDDuration << " periods" << std::endl;
-                }
-            }
-        }
-    }
-    
+    std::cout << "Execution Time:   " << executionTimeMs_ << " ms" << std::endl;
+    std::cout << "Peak Memory:      " << (peakMemoryUsageBytes_ / 1024.0 / 1024.0) << " MB" << std::endl;
     std::cout << "==================================" << std::endl;
 }
 

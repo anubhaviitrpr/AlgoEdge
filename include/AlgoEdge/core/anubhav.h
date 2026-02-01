@@ -12,8 +12,11 @@
 #include <functional>
 #include <chrono>
 #include <unordered_map>
+#include <thread>
+#include <atomic>
 #include "AlgoEdge/data/csv_datafeed.h"
 #include "AlgoEdge/strategy/base_strategy.h"
+#include "AlgoEdge/core/spsc_queue.h"
 
 namespace AlgoEdge {
 
@@ -99,7 +102,28 @@ public:
      */
     void printResults() const;
     
-private:    std::vector<CSVDataFeed> dataFeeds_;  ///< Data feeds for the backtest
+    /**
+     * @brief Set queue buffer size
+     */
+    void setBufferSize(size_t size) { bufferSize_ = size; }
+    
+    /**
+     * @brief Enable producer-consumer threading
+     */
+    void enableThreading(bool enable) { useThreading_ = enable; }
+    
+private:
+    /**
+     * @brief Producer thread: read CSV and push to queue
+     */
+    void producerThread(SPSCQueue<OHLCVData>& queue, CSVDataFeed& dataFeed);
+    
+    /**
+     * @brief Consumer thread: pop from queue and process
+     */
+    void consumerThread(SPSCQueue<OHLCVData>& queue);
+    
+    std::vector<CSVDataFeed> dataFeeds_;  ///< Data feeds for the backtest
     std::vector<StrategyPtr> strategies_;  ///< Strategies for the backtest
     std::vector<TradeSignal> signals_;     ///< Collection of trade signals
     
@@ -111,7 +135,18 @@ private:    std::vector<CSVDataFeed> dataFeeds_;  ///< Data feeds for the backte
     double totalReturn_{0.0};             ///< Total return of the backtest
     double highWaterMark_{initialCash_};  ///< Highest portfolio value
     std::vector<double> equityCurve_;     ///< Portfolio value over time
-    std::unordered_map<std::string, Position> positions_;  ///< Current positions
+    std::unordered_map<std::string, Position> positions_;
+    double currentShares_{0.0};           ///< Current shares in position
+    std::string currentSymbol_{"STOCK"};  ///< Symbol for positions
+    
+    // Threading configuration
+    size_t bufferSize_{1000};
+    bool useThreading_{true};
+    double lastProcessedPrice_{0.0};  ///< Last processed close price (for position closing)
+    
+    // Performance tracking
+    double executionTimeMs_{0.0};
+    size_t peakMemoryUsageBytes_{0};
 };
 
 } // namespace AlgoEdge
