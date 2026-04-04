@@ -1,18 +1,11 @@
 # Ignore build directories
-build/
-out/
+build*/
 CMakeFiles/
-Debug/
-Release/
-x64/
-x86/
-win32/
 bin/
 obj/
 
 # Ignore IDE-specific files
 .vscode/
-.vs/
 .idea/
 *.swp
 *.swo
@@ -30,28 +23,13 @@ obj/
 *.o
 *.obj
 *.pdb
-*.ilk
-*.exp
-*.lib
-*.dll
-*.exe
 *.so
 *.a
 *.dylib
 CMakeCache.txt
 CMakeSettings.json
 cmake_install.cmake
-*.sln
-*.vcxproj
-*.vcxproj.filters
 Makefile
-
-# Ignore generated files
-generated/
-moc_*.cpp
-ui_*.h
-qrc_*.cpp
-*.qm
 
 # Ignore dependencies
 /vendor/
@@ -79,17 +57,13 @@ CTestTestfile.cmake
 Testing/
 *.tmp
 *.stackdump
-ipch/
-*.aps
-*.opendb
-.vscode/*
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/launch.json
-!.vscode/extensions.json
 *.code-workspace
 .history/
 
-# Data files that may be large or personal
+# Data files — large datasets should not be committed
 *.csv
 *.dat
+# ...except the sample files shipped with the project
+!ITC.csv
+!HINDUNILVR.csv
+!HDFCBANK.csv
