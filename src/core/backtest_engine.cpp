@@ -75,35 +75,24 @@ void BacktestEngine::consumerThread(SPSCQueue<OHLCVData>& queue) {
     
     while (queue.pop(data)) {
         // Process existing trade signals up to this point in time
-        while (!signals_.empty() && signals_.front().index <= index) {
-            const auto& signal = signals_.front();
+        while (signalCursor_ < signals_.size() && 
+               signals_[signalCursor_].index <= index) {
+            const auto& signal = signals_[signalCursor_];
             
             if (signal.type == TradeSignal::Type::BUY && currentShares_ == 0.0) {
-                // Buy with all available cash (simplified)
                 currentShares_ = currentCash_ / signal.price;
-                std::cout << "ENGINE: Executed BUY at " << signal.price 
-                          << ", shares: " << currentShares_
-                          << ", cash remaining: " << (currentCash_ - currentShares_ * signal.price) 
-                          << std::endl;
-                currentCash_ = 0.0;
-                
-                // Record the position
-                positions_[currentSymbol_] = {signal.price, currentShares_, currentShares_ * signal.price};
-            } 
+                currentCash_   = 0.0;
+                positions_[currentSymbol_] = {
+                    signal.price, currentShares_, currentShares_ * signal.price
+                };
+            }
             else if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
-                // Sell all shares
-                currentCash_ += currentShares_ * signal.price;
-                std::cout << "ENGINE: Executed SELL at " << signal.price 
-                          << ", shares: " << currentShares_
-                          << ", cash: " << currentCash_ 
-                          << std::endl;
-                currentShares_ = 0.0;
-                
-                // Remove the position
+                currentCash_   += currentShares_ * signal.price;
+                currentShares_  = 0.0;
                 positions_.erase(currentSymbol_);
             }
-            
-            signals_.erase(signals_.begin());
+        
+            ++signalCursor_;
         }
         
         // Update the value of any open positions
@@ -167,6 +156,7 @@ bool BacktestEngine::run() {
     
     // Reset the engine state
     signals_.clear();
+    signalCursor_ = 0;
     currentCash_ = initialCash_;
     positions_.clear();
     equityCurve_.clear();
