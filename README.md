@@ -58,7 +58,7 @@ cmake --build .
 Below is a complete example showing how to use AlgoEdge to test a strategy:
 
 ```cpp
-#include "AlgoEdge/core/anubhav.h"                 // Main backtesting engine
+#include "AlgoEdge/core/backtest_engine.h"          // Main backtesting engine
 #include "AlgoEdge/strategy/simple_strategy.h"     // Example strategy
 #include <memory>                                  // For std::make_shared
 #include <iostream>                                // For console output
@@ -67,11 +67,11 @@ int main() {
     std::cout << "Starting AlgoEdge backtesting engine\n" << std::endl;
     
     // Step 1: Create the backtesting engine
-    AlgoEdge::Anubhav anubhav;
+    AlgoEdge::BacktestEngine backtestEngine;
     
     // Step 2: Add a data feed (your historical price data)
     // Replace with your actual CSV file path
-    anubhav.addData("ITC.csv");
+    backtestEngine.addData("ITC.csv");
     
     // Step 3: Create a trading strategy
     // SimpleStrategy takes two parameters: short and long moving average periods
@@ -80,15 +80,15 @@ int main() {
     auto strategy = std::make_shared<AlgoEdge::SimpleStrategy>(10, 30);
     
     // Step 4: Add the strategy to the engine
-    anubhav.addStrategy(strategy);
+    backtestEngine.addStrategy(strategy);
     
     // Step 5: Run the backtest through all the data
     std::cout << "Running backtest...\n" << std::endl;
-    anubhav.run();
+    backtestEngine.run();
     
     // Step 6: Print the performance results
     std::cout << "\n--- BACKTEST RESULTS ---\n" << std::endl;
-    anubhav.printResults();
+    backtestEngine.printResults();
     
     return 0;
 }

@@ -205,7 +205,7 @@ target_include_directories(algoedge_strategy PUBLIC ${CMAKE_SOURCE_DIR}/include)
 Create a main program to run a backtest with your strategy:
 
 ```cpp
-#include "AlgoEdge/core/anubhav.h"
+#include "AlgoEdge/core/backtest_engine.h"
 #include "my_strategy.h"  // Include your strategy header
 #include <memory>
 #include <iostream>

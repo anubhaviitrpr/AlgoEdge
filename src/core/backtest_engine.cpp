@@ -1,17 +1,13 @@
 /**
- * @file anubhav.cpp
- * @brief Implementation of the Anubhav backtesting engine
+ * @file backtest_engine.cpp
+ * @brief Implementation of the BacktestEngine
  */
 
-#include "AlgoEdge/core/anubhav.h"
+#include "AlgoEdge/core/backtest_engine.h"
 #include <iostream>
 #include <iomanip>
-#include <algorithm>
 #include <numeric>
 #include <cmath>
-#include <string>
-#include <map>
-#include <ctime>
 #include <chrono>
 
 #ifdef _WIN32
@@ -23,38 +19,45 @@
 
 namespace AlgoEdge {
 
-Anubhav::Anubhav() = default;
+BacktestEngine::BacktestEngine() = default;
 
-Anubhav::~Anubhav() = default;
+BacktestEngine::~BacktestEngine() = default;
 
-Anubhav& Anubhav::addData(const std::string& csvFile, bool hasHeader) {
+BacktestEngine& BacktestEngine::addData(const std::string& csvFile, bool hasHeader) {
     dataFeeds_.emplace_back(csvFile, hasHeader);
     return *this;
 }
 
-Anubhav& Anubhav::addStrategy(StrategyPtr strategy) {
+BacktestEngine& BacktestEngine::addStrategy(StrategyPtr strategy) {
     strategies_.push_back(strategy);
     return *this;
 }
 
-// Helper function to get current memory usage
 static size_t getCurrentMemoryUsage() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS_EX pmc;
-    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc))) {
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+            (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc))) {
         return pmc.WorkingSetSize;
     }
     return 0;
-#else
+#elif defined(__APPLE__)
     struct rusage usage;
     if (getrusage(RUSAGE_SELF, &usage) == 0) {
-        return usage.ru_maxrss * 1024; // Convert KB to bytes
+        return static_cast<size_t>(usage.ru_maxrss); // bytes on macOS
+    }
+    return 0;
+#else
+    // Linux: ru_maxrss is in kilobytes
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        return static_cast<size_t>(usage.ru_maxrss) * 1024UL;
     }
     return 0;
 #endif
 }
 
-void Anubhav::producerThread(SPSCQueue<OHLCVData>& queue, CSVDataFeed& dataFeed) {
+void BacktestEngine::producerThread(SPSCQueue<OHLCVData>& queue, CSVDataFeed& dataFeed) {
     const auto& data = dataFeed.getData();
     
     for (const auto& ohlcv : data) {
@@ -66,7 +69,7 @@ void Anubhav::producerThread(SPSCQueue<OHLCVData>& queue, CSVDataFeed& dataFeed)
     queue.finish();
 }
 
-void Anubhav::consumerThread(SPSCQueue<OHLCVData>& queue) {
+void BacktestEngine::consumerThread(SPSCQueue<OHLCVData>& queue) {
     OHLCVData data("1970-01-01T00:00:00+00:00", 0, 0, 0, 0, 0);
     size_t index = 0;
     
@@ -148,7 +151,7 @@ void Anubhav::consumerThread(SPSCQueue<OHLCVData>& queue) {
     }
 }
 
-bool Anubhav::run() {
+bool BacktestEngine::run() {
     if (dataFeeds_.empty()) {
         std::cerr << "No data feeds added to the engine." << std::endl;
         return false;
@@ -211,8 +214,8 @@ bool Anubhav::run() {
         
         SPSCQueue<OHLCVData> queue(bufferSize_);
         
-        std::thread producer(&Anubhav::producerThread, this, std::ref(queue), std::ref(dataFeeds_[0]));
-        std::thread consumer(&Anubhav::consumerThread, this, std::ref(queue));
+        std::thread producer(&BacktestEngine::producerThread, this, std::ref(queue), std::ref(dataFeeds_[0]));
+        std::thread consumer(&BacktestEngine::consumerThread, this, std::ref(queue));
         
         producer.join();
         consumer.join();
@@ -342,7 +345,7 @@ bool Anubhav::run() {
     return true;
 }
 
-void Anubhav::printResults() const {
+void BacktestEngine::printResults() const {
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "==================================" << std::endl;
     std::cout << "       Backtest Results           " << std::endl;

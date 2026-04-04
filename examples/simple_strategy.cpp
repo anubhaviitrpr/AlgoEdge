@@ -3,7 +3,7 @@
  * @brief Demonstrates the usage of AlgoEdge with a simple strategy
  */
 
-#include "AlgoEdge/core/anubhav.h"
+#include "AlgoEdge/core/backtest_engine.h"
 #include "AlgoEdge/strategy/simple_strategy.h"
 #include <iostream>
 #include <memory>
@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
     bool useThreading = (argc >= 3 && std::string(argv[2]) == "threaded");
     
     try {
-        AlgoEdge::Anubhav engine;
+        AlgoEdge::BacktestEngine engine;
         
         engine.enableThreading(useThreading);
         engine.setBufferSize(1000);

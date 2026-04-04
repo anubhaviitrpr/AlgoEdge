@@ -1,5 +1,5 @@
 set(SOURCES
-    anubhav.cpp
+    backtest_engine.cpp
 )
 
 add_library(algoedge_core STATIC ${SOURCES})
