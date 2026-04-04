@@ -76,29 +76,30 @@ void BacktestEngine::processBar(const OHLCVData& data, size_t index) {
         const auto& signal = signals_[signalCursor_];
 
         if (signal.type == TradeSignal::Type::BUY && currentShares_ == 0.0) {
-            currentShares_ = currentCash_ / signal.price;
-            currentCash_   = 0.0;
-            positions_[currentSymbol_] = {
-                signal.price, currentShares_, currentShares_ * signal.price
-            };
-            std::cout << "ENGINE: Executed BUY at "  << signal.price
-                      << ", shares: "               << currentShares_ << "\n";
+            currentShares_   = currentCash_ / signal.price;
+            currentCash_     = 0.0;
+            currentPosition_ = { signal.price, currentShares_, currentShares_ * signal.price };
+            inPosition_      = true;
+            if (verbose_)
+                std::cout << "ENGINE: Executed BUY at "  << signal.price
+                          << ", shares: "               << currentShares_ << "\n";
         }
         else if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
             currentCash_  += currentShares_ * signal.price;
-            std::cout << "ENGINE: Executed SELL at " << signal.price
-                      << ", shares: "               << currentShares_
-                      << ", cash: "                 << currentCash_   << "\n";
+            if (verbose_)
+                std::cout << "ENGINE: Executed SELL at " << signal.price
+                          << ", shares: "               << currentShares_
+                          << ", cash: "                 << currentCash_   << "\n";
             currentShares_ = 0.0;
-            positions_.erase(currentSymbol_);
+            inPosition_    = false;
         }
 
         ++signalCursor_;
     }
 
     // Mark-to-market the open position
-    if (currentShares_ > 0.0) {
-        positions_[currentSymbol_].value = currentShares_ * data.getClose();
+    if (inPosition_) {
+        currentPosition_.value = currentShares_ * data.getClose();
     }
 
     lastProcessedPrice_ = data.getClose();
@@ -109,10 +110,7 @@ void BacktestEngine::processBar(const OHLCVData& data, size_t index) {
     }
 
     // Equity curve
-    double portfolioValue = currentCash_;
-    for (const auto& [sym, pos] : positions_) {
-        portfolioValue += pos.value;
-    }
+    double portfolioValue = currentCash_ + (inPosition_ ? currentPosition_.value : 0.0);
     equityCurve_.push_back(portfolioValue);
 
     // High water mark and drawdown
@@ -151,9 +149,10 @@ bool BacktestEngine::run() {
     
     // Reset the engine state
     signals_.clear();
-    signalCursor_ = 0;
-    currentCash_ = initialCash_;
-    positions_.clear();
+    signalCursor_    = 0;
+    currentCash_     = initialCash_;
+    currentPosition_ = {};
+    inPosition_      = false;
     equityCurve_.clear();
     highWaterMark_ = initialCash_;
     maxDrawdown_ = 0.0;
@@ -192,7 +191,17 @@ bool BacktestEngine::run() {
     
     // For simplicity, we'll use only the first data feed for now
     const auto& data = dataFeeds_[0].getData();
-    
+
+    // Reserve exact capacity — one equity value per bar.
+    // Prevents repeated reallocation+copy as the vector grows.
+    equityCurve_.reserve(data.size());
+
+    // Signals are sparse relative to bars (one per crossover event).
+    // We can't know the exact count ahead of time, so reserve a small
+    // fixed amount to handle the first few crossovers without any
+    // reallocation. The vector will grow naturally beyond this if needed.
+    signals_.reserve(256);
+
     if (useThreading_) {
         std::cout << "\n[Producer-Consumer Mode]" << std::endl;
         std::cout << "Queue capacity: " << bufferSize_ << std::endl;
@@ -223,14 +232,13 @@ bool BacktestEngine::run() {
         const auto& signal = signals_[signalCursor_];
         
         if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
-            // Sell all shares
             currentCash_ += currentShares_ * signal.price;
-            std::cout << "ENGINE: Executed final SELL at " << signal.price 
-                      << ", shares: " << currentShares_
-                      << ", cash: " << currentCash_ 
-                      << std::endl;
+            if (verbose_)
+                std::cout << "ENGINE: Executed final SELL at " << signal.price
+                          << ", shares: " << currentShares_
+                          << ", cash: "   << currentCash_ << "\n";
             currentShares_ = 0.0;
-            positions_.erase(currentSymbol_);
+            inPosition_    = false;
         }
         
         ++signalCursor_;
@@ -239,13 +247,12 @@ bool BacktestEngine::run() {
     // Close any remaining positions at the last price
     if (currentShares_ > 0.0 && lastProcessedPrice_ > 0.0) {
         currentCash_ += currentShares_ * lastProcessedPrice_;
-        std::cout << "Closing final position at the end of the backtest" << std::endl;
-        std::cout << "ENGINE: Closing final position at " << lastProcessedPrice_
-                  << ", shares: " << currentShares_ 
-                  << ", cash: " << currentCash_
-                  << std::endl;
+        if (verbose_)
+            std::cout << "ENGINE: Closing final position at " << lastProcessedPrice_
+                      << ", shares: " << currentShares_
+                      << ", cash: "   << currentCash_ << "\n";
         currentShares_ = 0.0;
-        positions_.clear();
+        inPosition_    = false;
     }
     
     // Calculate final results

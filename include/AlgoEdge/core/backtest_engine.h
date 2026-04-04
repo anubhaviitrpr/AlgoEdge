@@ -10,7 +10,6 @@
 #include <vector>
 #include <string>
 #include <chrono>
-#include <unordered_map>
 #include <thread>
 #include "AlgoEdge/data/csv_datafeed.h"
 #include "AlgoEdge/strategy/base_strategy.h"
@@ -57,6 +56,7 @@ public:
     void setBufferSize(size_t size)    { bufferSize_ = size; }
     void enableThreading(bool enable)  { useThreading_ = enable; }
     void setInitialCash(double cash)   { initialCash_ = cash; }
+    void setVerbose(bool verbose)      { verbose_ = verbose; }
 
     // Run the backtest
     bool run();
@@ -87,13 +87,14 @@ private:
     double highWaterMark_{initialCash_};
     double maxDrawdown_{0.0};
     double totalReturn_{0.0};
-    std::string currentSymbol_{"STOCK"};
-    std::unordered_map<std::string, Position> positions_;
+    Position            currentPosition_{};
+    bool                inPosition_{false};
     std::vector<double> equityCurve_;
 
     // Threading config
     size_t bufferSize_{1000};
     bool   useThreading_{true};
+    bool   verbose_{false};
 
     // Performance metrics
     double executionTimeMs_{0.0};
