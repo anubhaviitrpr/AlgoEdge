@@ -130,12 +130,6 @@ void BacktestEngine::consumerThread(SPSCQueue<OHLCVData>& queue) {
             maxDrawdown_ = currentDrawdown;
         }
         
-        // Update peak memory usage
-        size_t currentMemory = getCurrentMemoryUsage();
-        if (currentMemory > peakMemoryUsageBytes_) {
-            peakMemoryUsageBytes_ = currentMemory;
-        }
-        
         index++;
     }
 }
@@ -214,9 +208,9 @@ bool BacktestEngine::run() {
         
         // Original single-threaded batch processing
         for (size_t i = 0; i < data.size(); ++i) {
-            // Process existing trade signals up to this point in time
-            while (!signals_.empty() && signals_.front().index <= i) {
-                const auto& signal = signals_.front();
+            // Process existing trade signals up to this point — O(1) cursor advance
+            while (signalCursor_ < signals_.size() && signals_[signalCursor_].index <= i) {
+                const auto& signal = signals_[signalCursor_];
                 
                 if (signal.type == TradeSignal::Type::BUY && currentShares_ == 0.0) {
                     // Buy with all available cash (simplified)
@@ -243,7 +237,7 @@ bool BacktestEngine::run() {
                     positions_.erase(currentSymbol_);
                 }
                 
-                signals_.erase(signals_.begin());
+                ++signalCursor_;
             }
             
             // Update the value of any open positions
@@ -280,12 +274,6 @@ bool BacktestEngine::run() {
             if (currentDrawdown > maxDrawdown_) {
                 maxDrawdown_ = currentDrawdown;
             }
-            
-            // Update peak memory usage
-            size_t currentMemory = getCurrentMemoryUsage();
-            if (currentMemory > peakMemoryUsageBytes_) {
-                peakMemoryUsageBytes_ = currentMemory;
-            }
         }
     }
     
@@ -294,9 +282,9 @@ bool BacktestEngine::run() {
         strategy->onFinish();
     }
     
-    // Process any remaining signals after all data
-    while (!signals_.empty()) {
-        const auto& signal = signals_.front();
+    // Process any remaining signals after all data — O(1) cursor advance
+    while (signalCursor_ < signals_.size()) {
+        const auto& signal = signals_[signalCursor_];
         
         if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
             // Sell all shares
@@ -309,7 +297,7 @@ bool BacktestEngine::run() {
             positions_.erase(currentSymbol_);
         }
         
-        signals_.erase(signals_.begin());
+        ++signalCursor_;
     }
     
     // Close any remaining positions at the last price
@@ -328,6 +316,9 @@ bool BacktestEngine::run() {
     finalCash_ = currentCash_;
     totalReturn_ = (finalCash_ / initialCash_) - 1.0;
     
+    // Sample peak memory once after all processing is done
+    peakMemoryUsageBytes_ = getCurrentMemoryUsage();
+
     // End timing
     auto endTime = std::chrono::high_resolution_clock::now();
     executionTimeMs_ = std::chrono::duration<double, std::milli>(endTime - startTime).count();
