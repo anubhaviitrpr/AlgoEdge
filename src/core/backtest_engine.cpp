@@ -69,68 +69,69 @@ void BacktestEngine::producerThread(SPSCQueue<OHLCVData>& queue, CSVDataFeed& da
     queue.finish();
 }
 
+void BacktestEngine::processBar(const OHLCVData& data, size_t index) {
+    // Drain all signals due at or before this bar — O(1) cursor advance
+    while (signalCursor_ < signals_.size() &&
+           signals_[signalCursor_].index <= index) {
+        const auto& signal = signals_[signalCursor_];
+
+        if (signal.type == TradeSignal::Type::BUY && currentShares_ == 0.0) {
+            currentShares_ = currentCash_ / signal.price;
+            currentCash_   = 0.0;
+            positions_[currentSymbol_] = {
+                signal.price, currentShares_, currentShares_ * signal.price
+            };
+            std::cout << "ENGINE: Executed BUY at "  << signal.price
+                      << ", shares: "               << currentShares_ << "\n";
+        }
+        else if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
+            currentCash_  += currentShares_ * signal.price;
+            std::cout << "ENGINE: Executed SELL at " << signal.price
+                      << ", shares: "               << currentShares_
+                      << ", cash: "                 << currentCash_   << "\n";
+            currentShares_ = 0.0;
+            positions_.erase(currentSymbol_);
+        }
+
+        ++signalCursor_;
+    }
+
+    // Mark-to-market the open position
+    if (currentShares_ > 0.0) {
+        positions_[currentSymbol_].value = currentShares_ * data.getClose();
+    }
+
+    lastProcessedPrice_ = data.getClose();
+
+    // Deliver bar to all strategies
+    for (auto& strategy : strategies_) {
+        strategy->onData(data, index);
+    }
+
+    // Equity curve
+    double portfolioValue = currentCash_;
+    for (const auto& [sym, pos] : positions_) {
+        portfolioValue += pos.value;
+    }
+    equityCurve_.push_back(portfolioValue);
+
+    // High water mark and drawdown
+    if (portfolioValue > highWaterMark_) {
+        highWaterMark_ = portfolioValue;
+    }
+    const double dd = (highWaterMark_ > 0.0)
+        ? (highWaterMark_ - portfolioValue) / highWaterMark_
+        : 0.0;
+    if (dd > maxDrawdown_) {
+        maxDrawdown_ = dd;
+    }
+}
+
 void BacktestEngine::consumerThread(SPSCQueue<OHLCVData>& queue) {
     OHLCVData data("1970-01-01T00:00:00+00:00", 0, 0, 0, 0, 0);
     size_t index = 0;
-    
     while (queue.pop(data)) {
-        // Process existing trade signals up to this point in time
-        while (signalCursor_ < signals_.size() && 
-               signals_[signalCursor_].index <= index) {
-            const auto& signal = signals_[signalCursor_];
-            
-            if (signal.type == TradeSignal::Type::BUY && currentShares_ == 0.0) {
-                currentShares_ = currentCash_ / signal.price;
-                currentCash_   = 0.0;
-                positions_[currentSymbol_] = {
-                    signal.price, currentShares_, currentShares_ * signal.price
-                };
-            }
-            else if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
-                currentCash_   += currentShares_ * signal.price;
-                currentShares_  = 0.0;
-                positions_.erase(currentSymbol_);
-            }
-        
-            ++signalCursor_;
-        }
-        
-        // Update the value of any open positions
-        if (currentShares_ > 0.0) {
-            positions_[currentSymbol_].value = currentShares_ * data.getClose();
-        }
-        
-        // Track last processed price
-        lastProcessedPrice_ = data.getClose();
-        
-        // Process data point with strategies
-        for (auto& strategy : strategies_) {
-            strategy->onData(data, index);
-        }
-        
-        // Calculate portfolio value for equity curve
-        double portfolioValue = currentCash_;
-        for (const auto& [sym, pos] : positions_) {
-            portfolioValue += pos.value;
-        }
-        
-        equityCurve_.push_back(portfolioValue);
-        
-        // Update high water mark and check drawdown
-        if (portfolioValue > highWaterMark_) {
-            highWaterMark_ = portfolioValue;
-        }
-        
-        double currentDrawdown = 0.0;
-        if (highWaterMark_ > 0.0) {
-            currentDrawdown = (highWaterMark_ - portfolioValue) / highWaterMark_;
-        }
-        
-        if (currentDrawdown > maxDrawdown_) {
-            maxDrawdown_ = currentDrawdown;
-        }
-        
-        index++;
+        processBar(data, index++);
     }
 }
 
@@ -208,72 +209,7 @@ bool BacktestEngine::run() {
         
         // Original single-threaded batch processing
         for (size_t i = 0; i < data.size(); ++i) {
-            // Process existing trade signals up to this point — O(1) cursor advance
-            while (signalCursor_ < signals_.size() && signals_[signalCursor_].index <= i) {
-                const auto& signal = signals_[signalCursor_];
-                
-                if (signal.type == TradeSignal::Type::BUY && currentShares_ == 0.0) {
-                    // Buy with all available cash (simplified)
-                    currentShares_ = currentCash_ / signal.price;
-                    std::cout << "ENGINE: Executed BUY at " << signal.price 
-                              << ", shares: " << currentShares_
-                              << ", cash remaining: " << (currentCash_ - currentShares_ * signal.price) 
-                              << std::endl;
-                    currentCash_ = 0.0;
-                    
-                    // Record the position
-                    positions_[currentSymbol_] = {signal.price, currentShares_, currentShares_ * signal.price};
-                } 
-                else if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
-                    // Sell all shares
-                    currentCash_ += currentShares_ * signal.price;
-                    std::cout << "ENGINE: Executed SELL at " << signal.price 
-                              << ", shares: " << currentShares_
-                              << ", cash: " << currentCash_ 
-                              << std::endl;
-                    currentShares_ = 0.0;
-                    
-                    // Remove the position
-                    positions_.erase(currentSymbol_);
-                }
-                
-                ++signalCursor_;
-            }
-            
-            // Update the value of any open positions
-            if (currentShares_ > 0.0) {
-                positions_[currentSymbol_].value = currentShares_ * data[i].getClose();
-            }
-            
-            // Track last processed price
-            lastProcessedPrice_ = data[i].getClose();
-            
-            // Process data point with strategies
-            for (auto& strategy : strategies_) {
-                strategy->onData(data[i], i);
-            }
-            
-            // Calculate portfolio value for equity curve
-            double portfolioValue = currentCash_;
-            for (const auto& [sym, pos] : positions_) {
-                portfolioValue += pos.value;
-            }
-            
-            equityCurve_.push_back(portfolioValue);
-            
-            // Update high water mark and check drawdown
-            if (portfolioValue > highWaterMark_) {
-                highWaterMark_ = portfolioValue;
-            }
-            
-            double currentDrawdown = 0.0;
-            if (highWaterMark_ > 0.0) {
-                currentDrawdown = (highWaterMark_ - portfolioValue) / highWaterMark_;
-            }
-            
-            if (currentDrawdown > maxDrawdown_) {
-                maxDrawdown_ = currentDrawdown;
-            }
+            processBar(data[i], i);
         }
     }
     
