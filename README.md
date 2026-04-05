@@ -64,7 +64,7 @@ AlgoEdge/
 ### Linux
 
 ```bash
-git clone https://github.com/yourname/AlgoEdge.git
+git clone https://github.com/anubhaviitrpr/AlgoEdge.git
 cd AlgoEdge
 cmake -B build
 cmake --build build -j$(nproc)
@@ -89,15 +89,19 @@ cmake --build build -j$(nproc)
 ```cpp
 #include "AlgoEdge/core/backtest_engine.h"
 #include "AlgoEdge/strategy/simple_strategy.h"
+#include <memory>
 
 int main(int argc, char* argv[]) {
     AlgoEdge::BacktestEngine engine;
 
-    engine.addData(argv[1])
-          .addStrategy(std::make_shared<AlgoEdge::SimpleStrategy>(10, 30));
+    engine.enableThreading(false);          // false = single-threaded batch mode
+    engine.setBufferSize(1000);             // SPSC queue depth (used in threaded mode)
+    engine.addData(argv[1], true);          // true = CSV has a header row
+    engine.addStrategy(std::make_shared<AlgoEdge::SimpleStrategy>(10, 30));
 
-    engine.run();
-    engine.printResults();
+    if (engine.run()) {
+        engine.printResults();
+    }
 
     return 0;
 }

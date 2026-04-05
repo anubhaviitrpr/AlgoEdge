@@ -2,16 +2,14 @@
 
 ## Core Concepts
 
-### Anubhav Engine
+### BacktestEngine
 
-The central component of AlgoEdge is the `Anubhav` engine. The name "Anubhav" means "experience" in Sanskrit, and this engine provides the experience of testing trading strategies with historical data.
+The central component of AlgoEdge is the `BacktestEngine`. It coordinates:
 
-This engine coordinates:
-
-- **Data Feeds**: Sources of market data (price history) for testing your trading strategies
-- **Strategies**: Your trading algorithms that decide when to buy and sell
-- **Execution**: The process of running your strategy against historical data
-- **Results**: Performance statistics like total return and drawdown that show how well your strategy performed
+- **Data Feeds**: Sources of market data loaded from CSV files
+- **Strategies**: Trading algorithms that decide when to buy and sell
+- **Execution**: Signal processing, position tracking, and mark-to-market accounting
+- **Results**: Performance statistics — total return, max drawdown, execution time, peak memory
 
 ### Data Handling
 
@@ -63,7 +61,7 @@ AlgoEdge includes a `SimpleStrategy` class as a working example that you can lea
 
 AlgoEdge runs your trading strategy through historical data in six steps:
 
-1. **Initialization**: The program sets up the backtesting environment, preparing everything needed for the test. This includes creating the main engine object (`Anubhav`), telling it which data files to use, and which strategy to test.
+1. **Initialization**: Create a `BacktestEngine`, attach data files and strategies via the fluent interface (`addData().addStrategy()`).
 
 2. **Data Loading**: The program loads your price data from the CSV files into memory. It converts text data into a format that can be efficiently processed by your strategy.
 
@@ -73,7 +71,7 @@ AlgoEdge runs your trading strategy through historical data in six steps:
 
 5. **Wrap-up**: After processing all historical data, the program calls your strategy's `onFinish()` method. This is where you can do final calculations or close any open positions.
 
-6. **Results Analysis**: The program calculates and displays key performance metrics like total return, annualized return, maximum drawdown (biggest loss from a peak), and risk metrics like Sharpe ratio that show how well your strategy balanced risk and reward.
+6. **Results Analysis**: `printResults()` reports total return, max drawdown, execution time, and peak memory usage.
 
 ## Extension Points
 
@@ -160,8 +158,6 @@ Thorough testing helps ensure your strategies work correctly:
 - **Component Testing**: Test each part of your system separately (indicators, signal generation, etc.)
 
 - **Full System Testing**: Run complete backtests to see how all components work together
-
-- **Benchmark Comparison**: Compare your results with known good implementations or published results
 
 - **Out-of-Sample Testing**: Always test your strategy on data it hasn't "seen" during development:
   - Develop using data from one time period
