@@ -75,7 +75,12 @@ private:
     int numTrades_{0};
     double totalProfit_{0.0};
     double entryPrice_{0.0};
-    
+
+    // Last bar state — used in onFinish() to close any open position
+    double lastClose_{0.0};
+    size_t lastIndex_{0};
+    std::chrono::system_clock::time_point lastTimestamp_{};
+
     // Optional: Helper methods for your strategy logic
     double calculateIndicator();
     bool checkBuyCondition(const OHLCVData& data);
@@ -102,6 +107,7 @@ The implementation file contains your strategy's actual logic.
 #include "my_strategy.h"
 #include <iostream>
 #include <iomanip>
+#include <ctime>
 
 namespace AlgoEdge {
 
@@ -125,14 +131,20 @@ bool MyStrategy::init() {
 void MyStrategy::onData(const OHLCVData& data, size_t index) {
     // Example trading logic (replace with your own)
     double price = data.getClose();
-    
+
+    // Track last bar so onFinish() can close any open position
+    lastClose_     = price;
+    lastIndex_     = index;
+    lastTimestamp_ = data.getDateTime();
+
     // Buy condition
     if (!inPosition_ && checkBuyCondition(data)) {
         inPosition_ = true;
         entryPrice_ = price;
         numTrades_++;
         
-        std::cout << "BUY at $" << price << " on " << data.getDateTime() << std::endl;
+        auto t = std::chrono::system_clock::to_time_t(data.getDateTime());
+        std::cout << "BUY at $" << price << " on " << std::ctime(&t);
         
         // Important: Signal the engine about the trade
         emitSignal(true, price, index, data.getDateTime());
@@ -152,14 +164,15 @@ void MyStrategy::onData(const OHLCVData& data, size_t index) {
 }
 
 void MyStrategy::onFinish() {
+    // Close any open position so the engine tallies results correctly
+    if (inPosition_ && lastIndex_ > 0) {
+        inPosition_ = false;
+        emitSignal(false, lastClose_, lastIndex_, lastTimestamp_);
+    }
+
     // Print results
     std::cout << "Strategy completed with " << numTrades_ << " trades" << std::endl;
     std::cout << "Total profit: $" << std::fixed << std::setprecision(2) << totalProfit_ << std::endl;
-    
-    // Handle any open positions
-    if (inPosition_) {
-        std::cout << "Warning: Still in position at end of backtest" << std::endl;
-    }
 }
 
 // Helper methods implementation
@@ -205,38 +218,31 @@ target_include_directories(algoedge_strategy PUBLIC ${CMAKE_SOURCE_DIR}/include)
 Create a main program to run a backtest with your strategy:
 
 ```cpp
-#include "AlgoEdge/core/anubhav.h"
-#include "my_strategy.h"  // Include your strategy header
+#include "AlgoEdge/core/backtest_engine.h"
+#include "my_strategy.h"
 #include <memory>
-#include <iostream>
 
-int main() {
-    // Set up the backtesting engine
-    AlgoEdge::Anubhav anubhav;
-    
-    // Load price data (true = has header row)
-    anubhav.addData("data.csv", true);
-    
-    // Create your strategy with your chosen parameters
-    auto strategy = std::make_shared<AlgoEdge::MyStrategy>(100.0, 95.0);
-    anubhav.addStrategy(strategy);
-    
-    // Run the backtest
-    if (anubhav.run()) {
-        // Print performance results
-        anubhav.printResults();
+int main(int argc, char* argv[]) {
+    AlgoEdge::BacktestEngine engine;
+
+    engine.enableThreading(false);          // false = single-threaded batch mode
+    engine.setBufferSize(1000);             // SPSC queue depth (used in threaded mode)
+    engine.addData(argv[1], true);          // true = CSV has a header row
+    engine.addStrategy(std::make_shared<AlgoEdge::MyStrategy>(100.0, 95.0));
+
+    if (engine.run()) {
+        engine.printResults();
     }
-    
+
     return 0;
 }
 ```
 
 Execution steps:
-1. Create an `Anubhav` engine instance
-2. Add your price data source
-3. Create and configure your strategy
-4. Run the backtest
-5. Display the results
+1. Create a `BacktestEngine` instance
+2. Add your data file and strategy via the fluent interface
+3. Run the backtest
+4. Display the results
 
 ## Advanced Strategy Development
 

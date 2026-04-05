@@ -1,0 +1,286 @@
+/**
+ * @file backtest_engine.cpp
+ * @brief Implementation of the BacktestEngine
+ */
+
+#include "AlgoEdge/core/backtest_engine.h"
+#include <iostream>
+#include <iomanip>
+#include <numeric>
+#include <cmath>
+#include <chrono>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <sys/resource.h>
+#endif
+
+namespace AlgoEdge {
+
+BacktestEngine::BacktestEngine() = default;
+
+BacktestEngine::~BacktestEngine() = default;
+
+BacktestEngine& BacktestEngine::addData(const std::string& csvFile, bool hasHeader) {
+    dataFeeds_.emplace_back(csvFile, hasHeader);
+    return *this;
+}
+
+BacktestEngine& BacktestEngine::addStrategy(StrategyPtr strategy) {
+    strategies_.push_back(strategy);
+    return *this;
+}
+
+static size_t getCurrentMemoryUsage() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+            (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc))) {
+        return pmc.WorkingSetSize;
+    }
+    return 0;
+#elif defined(__APPLE__)
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        return static_cast<size_t>(usage.ru_maxrss); // bytes on macOS
+    }
+    return 0;
+#else
+    // Linux: ru_maxrss is in kilobytes
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        return static_cast<size_t>(usage.ru_maxrss) * 1024UL;
+    }
+    return 0;
+#endif
+}
+
+void BacktestEngine::producerThread(SPSCQueue<OHLCVData>& queue, CSVDataFeed& dataFeed) {
+    const auto& data = dataFeed.getData();
+    
+    for (const auto& ohlcv : data) {
+        if (!queue.push(ohlcv)) {
+            break;
+        }
+    }
+    
+    queue.finish();
+}
+
+void BacktestEngine::processBar(const OHLCVData& data, size_t index) {
+    // Drain all signals due at or before this bar — O(1) cursor advance
+    while (signalCursor_ < signals_.size() &&
+           signals_[signalCursor_].index <= index) {
+        const auto& signal = signals_[signalCursor_];
+
+        if (signal.type == TradeSignal::Type::BUY && currentShares_ == 0.0) {
+            currentShares_   = currentCash_ / signal.price;
+            currentCash_     = 0.0;
+            currentPosition_ = { signal.price, currentShares_, currentShares_ * signal.price };
+            inPosition_      = true;
+            if (verbose_)
+                std::cout << "ENGINE: Executed BUY at "  << signal.price
+                          << ", shares: "               << currentShares_ << "\n";
+        }
+        else if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
+            currentCash_  += currentShares_ * signal.price;
+            if (verbose_)
+                std::cout << "ENGINE: Executed SELL at " << signal.price
+                          << ", shares: "               << currentShares_
+                          << ", cash: "                 << currentCash_   << "\n";
+            currentShares_ = 0.0;
+            inPosition_    = false;
+        }
+
+        ++signalCursor_;
+    }
+
+    // Mark-to-market the open position
+    if (inPosition_) {
+        currentPosition_.value = currentShares_ * data.getClose();
+    }
+
+    lastProcessedPrice_ = data.getClose();
+
+    // Deliver bar to all strategies
+    for (auto& strategy : strategies_) {
+        strategy->onData(data, index);
+    }
+
+    // Equity curve
+    double portfolioValue = currentCash_ + (inPosition_ ? currentPosition_.value : 0.0);
+    equityCurve_.push_back(portfolioValue);
+
+    // High water mark and drawdown
+    if (portfolioValue > highWaterMark_) {
+        highWaterMark_ = portfolioValue;
+    }
+    const double dd = (highWaterMark_ > 0.0)
+        ? (highWaterMark_ - portfolioValue) / highWaterMark_
+        : 0.0;
+    if (dd > maxDrawdown_) {
+        maxDrawdown_ = dd;
+    }
+}
+
+void BacktestEngine::consumerThread(SPSCQueue<OHLCVData>& queue) {
+    OHLCVData data("1970-01-01T00:00:00+00:00", 0, 0, 0, 0, 0);
+    size_t index = 0;
+    while (queue.pop(data)) {
+        processBar(data, index++);
+    }
+}
+
+bool BacktestEngine::run() {
+    if (dataFeeds_.empty()) {
+        std::cerr << "No data feeds added to the engine." << std::endl;
+        return false;
+    }
+    
+    if (strategies_.empty()) {
+        std::cerr << "No strategies added to the engine." << std::endl;
+        return false;
+    }
+    
+    // Start timing
+    auto startTime = std::chrono::high_resolution_clock::now();
+    
+    // Reset the engine state
+    signals_.clear();
+    signalCursor_    = 0;
+    currentCash_     = initialCash_;
+    currentPosition_ = {};
+    inPosition_      = false;
+    equityCurve_.clear();
+    highWaterMark_ = initialCash_;
+    maxDrawdown_ = 0.0;
+    peakMemoryUsageBytes_ = 0;
+    lastProcessedPrice_ = 0.0;
+    currentShares_ = 0.0;
+    
+    // Load all data feeds
+    for (auto& dataFeed : dataFeeds_) {
+        if (!dataFeed.load()) {
+            std::cerr << "Failed to load data feed." << std::endl;
+            return false;
+        }
+    }
+    
+    // Set up signal callbacks for strategies
+    for (auto& strategy : strategies_) {
+        strategy->setSignalCallback([this](bool isBuy, double price, size_t index, 
+                                         const std::chrono::system_clock::time_point& timestamp) {
+            signals_.push_back({
+                isBuy ? TradeSignal::Type::BUY : TradeSignal::Type::SELL,
+                price,
+                index,
+                timestamp
+            });
+        });
+    }
+    
+    // Initialize strategies
+    for (auto& strategy : strategies_) {
+        if (!strategy->init()) {
+            std::cerr << "Failed to initialize strategy." << std::endl;
+            return false;
+        }
+    }
+    
+    // For simplicity, we'll use only the first data feed for now
+    const auto& data = dataFeeds_[0].getData();
+
+    // Reserve exact capacity — one equity value per bar.
+    // Prevents repeated reallocation+copy as the vector grows.
+    equityCurve_.reserve(data.size());
+
+    // Signals are sparse relative to bars (one per crossover event).
+    // We can't know the exact count ahead of time, so reserve a small
+    // fixed amount to handle the first few crossovers without any
+    // reallocation. The vector will grow naturally beyond this if needed.
+    signals_.reserve(256);
+
+    if (useThreading_) {
+        std::cout << "\n[Producer-Consumer Mode]" << std::endl;
+        std::cout << "Queue capacity: " << bufferSize_ << std::endl;
+        
+        SPSCQueue<OHLCVData> queue(bufferSize_);
+        
+        std::thread producer(&BacktestEngine::producerThread, this, std::ref(queue), std::ref(dataFeeds_[0]));
+        std::thread consumer(&BacktestEngine::consumerThread, this, std::ref(queue));
+        
+        producer.join();
+        consumer.join();
+    } else {
+        std::cout << "\n[Batch Processing Mode]" << std::endl;
+        
+        // Original single-threaded batch processing
+        for (size_t i = 0; i < data.size(); ++i) {
+            processBar(data[i], i);
+        }
+    }
+    
+    // Let strategies finish up
+    for (auto& strategy : strategies_) {
+        strategy->onFinish();
+    }
+    
+    // Process any remaining signals after all data — O(1) cursor advance
+    while (signalCursor_ < signals_.size()) {
+        const auto& signal = signals_[signalCursor_];
+        
+        if (signal.type == TradeSignal::Type::SELL && currentShares_ > 0.0) {
+            currentCash_ += currentShares_ * signal.price;
+            if (verbose_)
+                std::cout << "ENGINE: Executed final SELL at " << signal.price
+                          << ", shares: " << currentShares_
+                          << ", cash: "   << currentCash_ << "\n";
+            currentShares_ = 0.0;
+            inPosition_    = false;
+        }
+        
+        ++signalCursor_;
+    }
+    
+    // Close any remaining positions at the last price
+    if (currentShares_ > 0.0 && lastProcessedPrice_ > 0.0) {
+        currentCash_ += currentShares_ * lastProcessedPrice_;
+        if (verbose_)
+            std::cout << "ENGINE: Closing final position at " << lastProcessedPrice_
+                      << ", shares: " << currentShares_
+                      << ", cash: "   << currentCash_ << "\n";
+        currentShares_ = 0.0;
+        inPosition_    = false;
+    }
+    
+    // Calculate final results
+    finalCash_ = currentCash_;
+    totalReturn_ = (finalCash_ / initialCash_) - 1.0;
+    
+    // Sample peak memory once after all processing is done
+    peakMemoryUsageBytes_ = getCurrentMemoryUsage();
+
+    // End timing
+    auto endTime = std::chrono::high_resolution_clock::now();
+    executionTimeMs_ = std::chrono::duration<double, std::milli>(endTime - startTime).count();
+    
+    return true;
+}
+
+void BacktestEngine::printResults() const {
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "==================================" << std::endl;
+    std::cout << "       Backtest Results           " << std::endl;
+    std::cout << "==================================" << std::endl;
+    std::cout << "Initial Cash:     $" << initialCash_ << std::endl;
+    std::cout << "Final Cash:       $" << finalCash_ << std::endl;
+    std::cout << "Total Return:     " << (totalReturn_ * 100) << "%" << std::endl;
+    std::cout << "Max Drawdown:     " << (maxDrawdown_ * 100) << "%" << std::endl;
+    std::cout << "Execution Time:   " << executionTimeMs_ << " ms" << std::endl;
+    std::cout << "Peak Memory:      " << (peakMemoryUsageBytes_ / 1024.0 / 1024.0) << " MB" << std::endl;
+    std::cout << "==================================" << std::endl;
+}
+
+} // namespace AlgoEdge

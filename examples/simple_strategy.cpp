@@ -3,38 +3,35 @@
  * @brief Demonstrates the usage of AlgoEdge with a simple strategy
  */
 
-#include "AlgoEdge/core/anubhav.h"
+#include "AlgoEdge/core/backtest_engine.h"
 #include "AlgoEdge/strategy/simple_strategy.h"
 #include <iostream>
 #include <memory>
 #include <string>
 
 int main(int argc, char** argv) {
-    // Check if a CSV file was provided
     if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " <csv_file>" << std::endl;
-        std::cerr << "Example: " << argv[0] << " ohlcv_data.csv" << std::endl;
+        std::cerr << "Usage: " << argv[0] << " <csv_file> [mode]" << std::endl;
+        std::cerr << "mode: batch (default) | threaded" << std::endl;
         return 1;
     }
     
     std::string csvFile = argv[1];
+    bool useThreading = (argc >= 3 && std::string(argv[2]) == "threaded");
     
     try {
-        // Create the backtesting engine
-        AlgoEdge::Anubhav anubhav;
+        AlgoEdge::BacktestEngine engine;
         
-        // Add data feed
-        anubhav.addData(csvFile, true);  // true = CSV has header
+        engine.enableThreading(useThreading);
+        engine.setBufferSize(1000);
+        engine.addData(csvFile, true);
         
-        // Create and add strategy
-        auto strategy = std::make_shared<AlgoEdge::SimpleStrategy>(50, 200);  // 10-day short MA, 30-day long MA
-        anubhav.addStrategy(strategy);
+        auto strategy = std::make_shared<AlgoEdge::SimpleStrategy>(10, 30);
+        engine.addStrategy(strategy);
         
-        // Run the backtest
         std::cout << "Starting backtest..." << std::endl;
-        if (anubhav.run()) {
-            // Print results
-            anubhav.printResults();
+        if (engine.run()) {
+            engine.printResults();
         } else {
             std::cerr << "Backtest failed." << std::endl;
             return 1;
